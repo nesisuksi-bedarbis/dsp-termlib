@@ -145,7 +145,8 @@ class TerminalEmulatorFactory {
             onBell: (() -> Unit)? = null,
             onResize: ((TerminalDimensions) -> Unit)? = null,
             onClipboardCopy: ((String) -> Unit)? = null,
-            onProgressChange: ((ProgressState, Int) -> Unit)? = null
+            onProgressChange: ((ProgressState, Int) -> Unit)? = null,
+            enableAltScreen: Boolean = true,
         ): TerminalEmulator {
             return TerminalEmulatorImpl(
                 looper = looper,
@@ -157,7 +158,8 @@ class TerminalEmulatorFactory {
                 onBell = onBell,
                 onResize = onResize,
                 onClipboardCopy = onClipboardCopy,
-                onProgressChange = onProgressChange
+                onProgressChange = onProgressChange,
+                enableAltScreen = enableAltScreen,
             )
         }
     }
@@ -203,7 +205,8 @@ internal class TerminalEmulatorImpl(
     private val onBell: (() -> Unit)? = null,
     private val onResize: ((TerminalDimensions) -> Unit)? = null,
     private val onClipboardCopy: ((String) -> Unit)? = null,
-    private val onProgressChange: ((ProgressState, Int) -> Unit)? = null
+    private val onProgressChange: ((ProgressState, Int) -> Unit)? = null,
+    private val enableAltScreen: Boolean = true,
 ) : TerminalEmulator, TerminalCallbacks {
 
     // Handler for escaping native mutex
@@ -266,7 +269,7 @@ internal class TerminalEmulatorImpl(
 
     // Native terminal instance - MUST be initialized AFTER damageLock and other state
     private val terminalNative by lazy {
-        TerminalNative(this).apply {
+        TerminalNative(this, enableAltScreen).apply {
             resize(initialRows, initialCols)
         }
     }
@@ -436,10 +439,14 @@ internal class TerminalEmulatorImpl(
         return 0
     }
 
+    // Track the last moverect source region so pushScrollbackLine knows
+    // whether it was a full-screen or partial scroll region scroll.
+    private var lastMoveRectSrc: TermRect? = null
+
     override fun moverect(dest: TermRect, src: TermRect): Int {
-        // Note: Segment shifting is handled in pushScrollbackLine to ensure correct ordering.
-        // moverect is called BEFORE pushScrollbackLine, so we can't shift segments here
-        // or pushScrollbackLine would get the wrong segments for line 0.
+        // Save source rect — pushScrollbackLine uses it to limit segment shifting
+        // to lines within the scroll region (avoiding corruption of tmux status bars etc.)
+        lastMoveRectSrc = src
         // Treat moverect as damage on the destination
         return damage(dest.startRow, dest.endRow, dest.startCol, dest.endCol)
     }
@@ -548,20 +555,30 @@ internal class TerminalEmulatorImpl(
             }
             scrollbackDirty = true
 
-            // SECOND: Shift semantic segments up by 1 row (line N's segments move to line N-1)
-            // This simulates what happens when the screen scrolls up
+            // Shift semantic segments up within the scroll region only.
+            // Lines outside the region (e.g. tmux status bar) keep their segments.
+            val moveRect = lastMoveRectSrc
+            lastMoveRectSrc = null
             if (currentLines.size > 1) {
+                val shiftEnd = if (moveRect != null) {
+                    // Partial scroll region: only shift within the region
+                    moveRect.endRow.coerceAtMost(currentLines.size)
+                } else {
+                    // Full-screen scroll
+                    currentLines.size
+                }
                 val newLines = currentLines.toMutableList()
-                // Shift segments from line N to line N-1
-                for (row in 0 until currentLines.size - 1) {
+                for (row in 0 until shiftEnd - 1) {
                     newLines[row] = currentLines[row].copy(
                         semanticSegments = currentLines[row + 1].semanticSegments
                     )
                 }
-                // Clear segments for the last line (new empty line at bottom)
-                newLines[currentLines.size - 1] = currentLines[currentLines.size - 1].copy(
-                    semanticSegments = emptyList()
-                )
+                // Clear segments for the last line in the scroll region
+                if (shiftEnd > 0 && shiftEnd <= currentLines.size) {
+                    newLines[shiftEnd - 1] = currentLines[shiftEnd - 1].copy(
+                        semanticSegments = emptyList()
+                    )
+                }
                 currentLines = newLines
             }
 
@@ -575,8 +592,53 @@ internal class TerminalEmulatorImpl(
     }
 
     override fun popScrollbackLine(cols: Int, cells: Array<ScreenCell>): Int {
-        // Not implemented - scrollback is managed separately
-        return 0
+        synchronized(damageLock) {
+            if (scrollback.isEmpty()) return 0
+
+            val line = scrollback.removeAt(scrollback.size - 1)
+            scrollbackDirty = true
+
+            // Convert TerminalLine.Cell back to ScreenCell (reverse of pushScrollbackLine)
+            for (i in 0 until minOf(cols, cells.size)) {
+                val cell = line.cells.getOrNull(i)
+                if (cell != null) {
+                    cells[i] = ScreenCell(
+                        char = cell.char,
+                        combiningChars = cell.combiningChars,
+                        fgRed = (cell.fgColor.red * 255).toInt(),
+                        fgGreen = (cell.fgColor.green * 255).toInt(),
+                        fgBlue = (cell.fgColor.blue * 255).toInt(),
+                        bgRed = (cell.bgColor.red * 255).toInt(),
+                        bgGreen = (cell.bgColor.green * 255).toInt(),
+                        bgBlue = (cell.bgColor.blue * 255).toInt(),
+                        bold = cell.bold,
+                        italic = cell.italic,
+                        underline = cell.underline,
+                        reverse = cell.reverse,
+                        strike = cell.strike,
+                        width = cell.width,
+                    )
+                } else {
+                    // Fill remaining columns with empty cells using current defaults
+                    cells[i] = ScreenCell(
+                        char = ' ',
+                        fgRed = (currentDefaultForeground.red * 255).toInt(),
+                        fgGreen = (currentDefaultForeground.green * 255).toInt(),
+                        fgBlue = (currentDefaultForeground.blue * 255).toInt(),
+                        bgRed = (currentDefaultBackground.red * 255).toInt(),
+                        bgGreen = (currentDefaultBackground.green * 255).toInt(),
+                        bgBlue = (currentDefaultBackground.blue * 255).toInt(),
+                    )
+                }
+            }
+
+            propertyChanged = true
+            if (!damagePosted) {
+                handler.post { processPendingUpdates() }
+                damagePosted = true
+            }
+        }
+        return 1
     }
 
     override fun onKeyboardInput(data: ByteArray): Int {

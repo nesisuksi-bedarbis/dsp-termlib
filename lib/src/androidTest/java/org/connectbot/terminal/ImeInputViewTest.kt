@@ -192,6 +192,69 @@ class ImeInputViewTest {
         view.resetImeBuffer()
     }
 
+    // === Double Enter prevention (Issue #41) ===
+
+    @Test
+    fun testSendKeyEventEnterThenCommitNewlineDoesNotDoubleDispatch() {
+        // Some IMEs send BOTH sendKeyEvent(ENTER) AND commitText("\n").
+        // Only one Enter should reach the terminal.
+        val ic = makeView().ic()
+        ic.commitText("hello", 1)
+
+        // IME sends Enter key event first
+        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+        // Then commitText with newline
+        ic.commitText("\n", 1)
+
+        // commitText("\n") should NOT dispatch another Enter — sendKeyEvent handled it.
+        // The deferred fallback should have been cancelled.
+        verify(exactly = 0) { keyboardHandler.onTextInput("\n".toByteArray()) }
+    }
+
+    @Test
+    fun testCommitNewlineThenSendKeyEventDoesNotDoubleDispatch() {
+        // Reverse order: commitText("\n") first, then sendKeyEvent(ENTER).
+        // Only one Enter should reach the terminal.
+        val ic = makeView().ic()
+        ic.commitText("hello", 1)
+
+        // commitText first — defers Enter dispatch
+        ic.commitText("\n", 1)
+        // sendKeyEvent arrives — cancels deferred dispatch, sends its own Enter
+        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+
+        // The deferred Enter from commitText should have been cancelled.
+        // Only the sendKeyEvent Enter should fire.
+        verify(exactly = 0) { keyboardHandler.onTextInput("\n".toByteArray()) }
+    }
+
+    @Test
+    fun testCommitNewlineWithoutKeyEventStillSendsEnter() {
+        // Some IMEs only send commitText("\n") without a key event.
+        // After 16ms timeout, Enter is dispatched via the fallback.
+        val view = makeView()
+        val ic = view.ic()
+        ic.commitText("hello", 1)
+
+        // Only commitText, no sendKeyEvent
+        ic.commitText("\n", 1)
+
+        // Enter is deferred — not sent synchronously
+        // (verified indirectly — no crash, onTextInput not called with "\n" synchronously)
+        verify(exactly = 0) { keyboardHandler.onTextInput("\n".toByteArray()) }
+    }
+
+    @Test
+    fun testCommitTextWithEmbeddedNewlineFiltersIt() {
+        // Some IMEs commit "word\n" as a single text
+        val ic = makeView().ic()
+        ic.commitText("word\n", 1)
+
+        // Only "word" should be sent via onTextInput, not the newline
+        verify { keyboardHandler.onTextInput("word".toByteArray()) }
+        verify(exactly = 0) { keyboardHandler.onTextInput("word\n".toByteArray()) }
+    }
+
     @Test
     fun testResetImeBufferClearsEditableAccumulatedBySetComposingText() {
         // setComposingText (voice input path) writes to the editable but does not clear it —

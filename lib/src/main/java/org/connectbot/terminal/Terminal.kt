@@ -30,10 +30,11 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.drag
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
@@ -56,11 +57,9 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.key.Key
@@ -110,6 +109,40 @@ private const val CURSOR_BLINK_RATE_MS = 500L
 private const val WAIT_FOR_SECOND_TOUCH_MS = 40L
 
 /**
+ * Long-press threshold for the gesture callback (ms).
+ * When a gestureCallback is present, fires onLongPress at this time.
+ * Short enough to feel responsive as a right-click; user must hold past
+ * MOUSE_MODE_SELECTION_DELAY_MS for text selection.
+ */
+private const val CALLBACK_LONG_PRESS_MS = 400L
+
+/**
+ * Long-press delay for text selection when a gesture callback is present (ms).
+ * Longer than CALLBACK_LONG_PRESS_MS so the user can distinguish
+ * callback action (release before 500ms) from selection (hold past 500ms).
+ */
+private const val MOUSE_MODE_SELECTION_DELAY_MS = 500L
+
+/**
+ * Millis after last multi-touch event to suppress tap from stale
+ * finger lift-off after a pinch-to-zoom. Only blocks taps, not
+ * long-press or drag gestures.
+ */
+private const val MULTITOUCH_LIFTOFF_MS = 200L
+
+/**
+ * Pixels of vertical drag accumulated before emitting one scroll callback event.
+ * Lower values feel more responsive in TUI apps but send more escape sequences.
+ */
+private const val SCROLL_THRESHOLD_PX = 24f
+
+/**
+ * Fraction of terminal height at top/bottom that triggers edge-scroll
+ * when dragging selection near the boundary.
+ */
+private const val EDGE_SCROLL_ZONE = 0.12f
+
+/**
  * Text selection magnifier loupe size in dp.
  */
 private const val MAGNIFIER_SIZE_DP = 100
@@ -140,14 +173,14 @@ private const val KEYBOARD_SHOW_DELAY_MS = 50L
 private val TERMINAL_BORDER_WIDTH = 2.dp
 
 /**
- * Minimum zoom scale for pinch-to-zoom gesture.
+ * Minimum font size for pinch-to-zoom gesture (sp).
  */
-private const val MIN_ZOOM_SCALE = 0.5f
+private const val MIN_PINCH_FONT_SP = 6f
 
 /**
- * Maximum zoom scale for pinch-to-zoom gesture.
+ * Maximum font size for pinch-to-zoom gesture (sp).
  */
-private const val MAX_ZOOM_SCALE = 3f
+private const val MAX_PINCH_FONT_SP = 32f
 
 /**
  * Size of the copy button when selection is active in dp.
@@ -167,17 +200,13 @@ private val SELECTION_HIGHLIGHT_COLOR = Color(0xFF4A90E2)
 /**
  * Touch radius in pixels for detecting selection handle touches.
  */
-private const val HANDLE_HIT_RADIUS = 50f
+private const val HANDLE_HIT_RADIUS = 80f
 
 /**
  * Vertical offset in dp to position the magnifier above the finger.
  */
 private val MAGNIFIER_VERTICAL_OFFSET = 40.dp
 
-/**
- * Center offset multiplier for magnifier positioning.
- */
-private const val MAGNIFIER_CENTER_OFFSET_MULTIPLIER = 1.2f
 
 /**
  * Border width for the magnifier loupe in dp.
@@ -281,12 +310,15 @@ fun Terminal(
     showSoftKeyboard: Boolean = true,
     focusRequester: FocusRequester = remember { FocusRequester() },
     onTerminalTap: () -> Unit = {},
+    onTerminalDoubleTap: () -> Unit = {},
     onImeVisibilityChanged: (Boolean) -> Unit = {},
     forcedSize: Pair<Int, Int>? = null,
     modifierManager: ModifierManager? = null,
     onSelectionControllerAvailable: ((SelectionController) -> Unit)? = null,
     onHyperlinkClick: (String) -> Unit = {},
-    onComposeControllerAvailable: ((ComposeController) -> Unit)? = null
+    onComposeControllerAvailable: ((ComposeController) -> Unit)? = null,
+    onFontSizeChanged: ((TextUnit) -> Unit)? = null,
+    gestureCallback: TerminalGestureCallback? = null,
 ) {
     TerminalWithAccessibility(
         terminalEmulator = terminalEmulator,
@@ -301,12 +333,15 @@ fun Terminal(
         showSoftKeyboard = showSoftKeyboard,
         focusRequester = focusRequester,
         onTerminalTap = onTerminalTap,
+        onTerminalDoubleTap = onTerminalDoubleTap,
         onImeVisibilityChanged = onImeVisibilityChanged,
         forcedSize = forcedSize,
         modifierManager = modifierManager,
         onSelectionControllerAvailable = onSelectionControllerAvailable,
         onHyperlinkClick = onHyperlinkClick,
-        onComposeControllerAvailable = onComposeControllerAvailable
+        onComposeControllerAvailable = onComposeControllerAvailable,
+        onFontSizeChanged = onFontSizeChanged,
+        gestureCallback = gestureCallback,
     )
 }
 
@@ -330,13 +365,16 @@ fun TerminalWithAccessibility(
     showSoftKeyboard: Boolean = true,
     focusRequester: FocusRequester = remember { FocusRequester() },
     onTerminalTap: () -> Unit = {},
+    onTerminalDoubleTap: () -> Unit = {},
     onImeVisibilityChanged: (Boolean) -> Unit = {},
     forcedSize: Pair<Int, Int>? = null,
     modifierManager: ModifierManager? = null,
     forceAccessibilityEnabled: Boolean? = null,
     onSelectionControllerAvailable: ((SelectionController) -> Unit)? = null,
     onHyperlinkClick: (String) -> Unit = {},
-    onComposeControllerAvailable: ((ComposeController) -> Unit)? = null
+    onComposeControllerAvailable: ((ComposeController) -> Unit)? = null,
+    onFontSizeChanged: ((TextUnit) -> Unit)? = null,
+    gestureCallback: TerminalGestureCallback? = null,
 ) {
     if (terminalEmulator !is TerminalEmulatorImpl) {
         Box(
@@ -365,12 +403,12 @@ fun TerminalWithAccessibility(
         KeyboardHandler(terminalEmulator, modifierManager)
     }
 
-    // Font size and zoom state
-    var zoomScale by remember(terminalEmulator) { mutableStateOf(1f) }
-    var zoomOffset by remember(terminalEmulator) { mutableStateOf(Offset.Zero) }
-    var zoomOrigin by remember(terminalEmulator) { mutableStateOf(TransformOrigin.Center) }
-    var isZooming by remember(terminalEmulator) { mutableStateOf(false) }
+    // Font size state (pinch-to-zoom adjusts this directly)
     var calculatedFontSize by remember(terminalEmulator) { mutableStateOf(initialFontSize) }
+    // Track whether a pinch gesture set the font size, to avoid the
+    // initialFontSize LaunchedEffect overwriting it before the preference
+    // round-trips back.
+    var fontSetByPinch by remember(terminalEmulator) { mutableStateOf(false) }
 
     // Magnifying glass state
     var showMagnifier by remember(terminalEmulator) { mutableStateOf(false) }
@@ -559,6 +597,18 @@ fun TerminalWithAccessibility(
             override fun clearSelection() {
                 selectionManager.clearSelection()
             }
+
+            override fun updateSelectionStart(row: Int, col: Int) {
+                selectionManager.updateSelectionStart(row, col)
+            }
+
+            override fun updateSelectionEnd(row: Int, col: Int) {
+                selectionManager.updateSelectionEnd(row, col)
+            }
+
+            override fun getSelectionRange(): SelectionRange? {
+                return selectionManager.selectionRange
+            }
         }
     }
 
@@ -695,9 +745,13 @@ fun TerminalWithAccessibility(
                 calculatedFontSize = optimalSize.sp
             }
         } else {
-            // When not forcing size, reset the font size to the initial value.
+            // Sync from external font size changes (e.g. settings slider).
+            // Skip if a pinch gesture just set the size — the preference
+            // will round-trip back as a new initialFontSize momentarily.
             LaunchedEffect(initialFontSize) {
-                if (calculatedFontSize != initialFontSize) {
+                if (fontSetByPinch) {
+                    fontSetByPinch = false
+                } else if (calculatedFontSize != initialFontSize) {
                     calculatedFontSize = initialFontSize
                 }
             }
@@ -751,8 +805,8 @@ fun TerminalWithAccessibility(
 
         // Draw terminal content with context menu overlay
         Box(
-            modifier = (if (forcedSize != null && !isZooming && zoomScale == 1f) {
-                // Add border outside the terminal content (only when not zooming)
+            modifier = (if (forcedSize != null) {
+                // Add border outside the terminal content
                 Modifier
                     .size(
                         width = with(density) { terminalWidthPx.toDp() },
@@ -764,13 +818,19 @@ fun TerminalWithAccessibility(
                     )
             } else {
                 Modifier.fillMaxSize()
-            }).pointerInput(terminalEmulator, baseCharHeight) {
+            }).pointerInput(terminalEmulator, gestureCallback) {
                 val touchSlopSquared =
                     viewConfiguration.touchSlop * viewConfiguration.touchSlop
+                var lastMultiTouchTime = 0L
+                var lastTapTime = 0L
                 coroutineScope {
                     awaitEachGesture {
                         var gestureType: GestureType = GestureType.Undetermined
                         val down = awaitFirstDown(requireUnconsumed = false)
+
+                        // Suppress taps/swipes for a window after pinch-to-zoom ends
+                        val sincePinch = System.currentTimeMillis() - lastMultiTouchTime
+                        val inPinchCooldown = sincePinch < MULTITOUCH_LIFTOFF_MS
 
                         // 1. Check if touching a selection handle first
                         if (selectionManager.mode != SelectionMode.NONE && !selectionManager.isSelecting) {
@@ -811,7 +871,6 @@ fun TerminalWithAccessibility(
                                         magnifierPosition = change.position
                                         change.consume()
                                     }
-
                                     showMagnifier = false
                                     // Don't auto-show menu again after dragging handle
                                     return@awaitEachGesture
@@ -819,13 +878,33 @@ fun TerminalWithAccessibility(
                             }
                         }
 
-                        // 2. Start long press detection for selection
-                        // Only start selection if no selection is already active
+                        // 2. Long press detection
+                        // When gestureCallback is present, fire onLongPress at 400ms
+                        // then wait until 1000ms for selection start.
+                        // When no callback, use the system long-press timeout for selection.
                         var longPressDetected = false
                         var gestureEnded = false
+                        var callbackLongPressFired = false
+
+                        val callbackLongPressJob = if (gestureCallback != null) {
+                            launch {
+                                delay(CALLBACK_LONG_PRESS_MS)
+                                if (gestureType == GestureType.Undetermined && !gestureEnded) {
+                                    val col = (down.position.x / baseCharWidth).toInt()
+                                        .coerceIn(0, screenState.snapshot.cols - 1)
+                                    val row = (down.position.y / baseCharHeight).toInt()
+                                        .coerceIn(0, screenState.snapshot.rows - 1)
+                                    callbackLongPressFired = true
+                                    gestureCallback.onLongPress(col, row)
+                                }
+                            }
+                        } else null
+
                         val longPressJob = launch {
-                            delay(viewConfiguration.longPressTimeoutMillis)
-                            // Only trigger long press if gesture is still undetermined AND still in progress
+                            delay(
+                                if (gestureCallback != null) MOUSE_MODE_SELECTION_DELAY_MS
+                                else viewConfiguration.longPressTimeoutMillis
+                            )
                             if (gestureType == GestureType.Undetermined &&
                                 selectionManager.mode == SelectionMode.NONE &&
                                 !gestureEnded
@@ -855,46 +934,34 @@ fun TerminalWithAccessibility(
                             awaitPointerEvent().changes.firstOrNull { it.id != down.id && it.pressed }
                         }
 
-                        if (secondPointer != null) {
+                        if (secondPointer != null && forcedSize == null) {
                             longPressJob.cancel()
+                            callbackLongPressJob?.cancel()
                             gestureType = GestureType.Zoom
 
-                            // Handle zoom using Compose's built-in gesture calculations
-                            isZooming = true
-
-                            val centerX = (down.position.x + secondPointer.position.x) / 2f
-                            val centerY = (down.position.y + secondPointer.position.y) / 2f
-                            zoomOrigin = TransformOrigin(
-                                pivotFractionX = centerX / size.width,
-                                pivotFractionY = centerY / size.height
-                            )
+                            // Pinch-to-zoom: adjust font size directly
+                            val startFontSize = calculatedFontSize.value
+                            var cumulativeZoom = 1f
 
                             while (true) {
                                 val event = awaitPointerEvent()
                                 if (event.changes.all { !it.pressed }) break
 
                                 if (event.changes.size > 1) {
-                                    val gestureZoom = event.calculateZoom()
-                                    val gesturePan = event.calculatePan()
-
-                                    val oldScale = zoomScale
-                                    val newScale =
-                                        (oldScale * gestureZoom).coerceIn(
-                                            MIN_ZOOM_SCALE,
-                                            MAX_ZOOM_SCALE
-                                        )
-
-                                    zoomOffset += gesturePan
-                                    zoomScale = newScale
+                                    cumulativeZoom *= event.calculateZoom()
+                                    val newSize = (startFontSize * cumulativeZoom)
+                                        .coerceIn(MIN_PINCH_FONT_SP, MAX_PINCH_FONT_SP)
+                                    calculatedFontSize = newSize.sp
 
                                     event.changes.forEach { it.consume() }
                                 }
                             }
 
-                            // Gesture ended - reset
-                            isZooming = false
-                            zoomScale = 1f
-                            zoomOffset = Offset.Zero
+                            // Persist the new font size; flag prevents the
+                            // LaunchedEffect from resetting before round-trip.
+                            fontSetByPinch = true
+                            onFontSizeChanged?.invoke(calculatedFontSize)
+                            lastMultiTouchTime = System.currentTimeMillis()
 
                             return@awaitEachGesture
                         }
@@ -904,6 +971,11 @@ fun TerminalWithAccessibility(
                         velocityTracker.addPosition(down.uptimeMillis, down.position)
 
                         // 5. Event loop for single-touch gestures
+                        // Track accumulated scroll for callback quantization
+                        var accumulatedScrollY = 0f
+                        // Track whether this is a horizontal drag (tab swipe)
+                        var isHorizontalDrag = false
+
                         while (true) {
                             val event: PointerEvent =
                                 awaitPointerEvent(PointerEventPass.Main)
@@ -914,16 +986,39 @@ fun TerminalWithAccessibility(
                                 change.uptimeMillis,
                                 change.position
                             )
-                            val dragAmount = change.positionChange()
+                            // Use raw position delta — positionChange() may return
+                            // zero if pagerSwipeOverride consumed on Initial pass.
+                            val dragAmount = change.position - change.previousPosition
 
-                            // Determine gesture if still undetermined
-                            if (gestureType == GestureType.Undetermined && !longPressDetected) {
-                                if (dragAmount.getDistanceSquared() > touchSlopSquared) {
-                                    longPressJob.cancel()
-                                    gestureType = GestureType.Scroll
-                                    // Clear any active selection when scrolling starts
-                                    if (selectionManager.mode != SelectionMode.NONE) {
-                                        selectionManager.clearSelection()
+                            // Determine gesture if still undetermined.
+                            // Use total distance from touch-down (not per-frame delta)
+                            // so moderate-speed scrolling still triggers classification.
+                            // Skip once long-press or callback has fired — the user is
+                            // holding intentionally and movement should extend selection.
+                            if (gestureType == GestureType.Undetermined &&
+                                !longPressDetected && !callbackLongPressFired
+                            ) {
+                                val totalDx = change.position.x - down.position.x
+                                val totalDy = change.position.y - down.position.y
+                                if (totalDx * totalDx + totalDy * totalDy > touchSlopSquared) {
+                                    val absDx = kotlin.math.abs(totalDx)
+                                    val absDy = kotlin.math.abs(totalDy)
+                                    if (absDx > absDy) {
+                                        // Horizontal drag — clear stale selection, let pager handle
+                                        isHorizontalDrag = true
+                                        longPressJob.cancel()
+                                        callbackLongPressJob?.cancel()
+                                        if (selectionManager.mode != SelectionMode.NONE) {
+                                            selectionManager.clearSelection()
+                                        }
+                                    } else {
+                                        longPressJob.cancel()
+                                        callbackLongPressJob?.cancel()
+                                        gestureType = GestureType.Scroll
+                                        // Clear any active selection when scrolling starts
+                                        if (selectionManager.mode != SelectionMode.NONE) {
+                                            selectionManager.clearSelection()
+                                        }
                                     }
                                 }
                             }
@@ -943,59 +1038,117 @@ fun TerminalWithAccessibility(
                                             dragCol
                                         )
                                         magnifierPosition = change.position
+
+                                        // Edge-scroll: when dragging near top/bottom
+                                        // during selection, fire scroll callback so TUI
+                                        // apps scroll the underlying content.
+                                        if (gestureCallback != null) {
+                                            val relY = change.position.y /
+                                                (screenState.snapshot.rows * baseCharHeight)
+                                            if (relY < EDGE_SCROLL_ZONE || relY > 1f - EDGE_SCROLL_ZONE) {
+                                                val scrollUp = relY < EDGE_SCROLL_ZONE
+                                                gestureCallback.onScroll(dragCol, dragRow, scrollUp)
+                                            }
+                                        }
                                     }
                                 }
 
                                 GestureType.Scroll -> {
-                                    // Update scroll offset
-                                    // Drag down (positive dragAmount.y) = view older content (increase scrollbackPosition)
-                                    // Drag up (negative dragAmount.y) = view newer content (decrease scrollbackPosition)
-                                    val newOffset = (scrollOffset.value + dragAmount.y)
-                                        .coerceIn(0f, maxScroll)
-                                    coroutineScope.launch {
-                                        scrollOffset.snapTo(newOffset)
-                                    }
+                                    if (gestureCallback != null) {
+                                        // Quantized scroll: accumulate drag and fire
+                                        // callback for each SCROLL_THRESHOLD_PX crossed
+                                        accumulatedScrollY += dragAmount.y
+                                        while (kotlin.math.abs(accumulatedScrollY) >= SCROLL_THRESHOLD_PX) {
+                                            val draggedUp = accumulatedScrollY < 0
+                                            accumulatedScrollY += if (draggedUp) SCROLL_THRESHOLD_PX else -SCROLL_THRESHOLD_PX
+                                            // Natural scrolling: finger down = scroll up (older content)
+                                            val scrollUp = !draggedUp
+                                            val col = (change.position.x / baseCharWidth).toInt()
+                                                .coerceIn(0, screenState.snapshot.cols - 1)
+                                            val row = (change.position.y / baseCharHeight).toInt()
+                                                .coerceIn(0, screenState.snapshot.rows - 1)
+                                            val consumed = gestureCallback.onScroll(col, row, scrollUp)
+                                            if (!consumed) {
+                                                // Callback didn't handle it — do scrollback
+                                                val scrollDir = if (scrollUp) 1 else -1
+                                                screenState.scrollBy(scrollDir)
+                                                coroutineScope.launch {
+                                                    scrollOffset.snapTo(
+                                                        screenState.scrollbackPosition * baseCharHeight
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        // No callback: smooth pixel-level scrollback
+                                        val newOffset = (scrollOffset.value + dragAmount.y)
+                                            .coerceIn(0f, maxScroll)
+                                        coroutineScope.launch {
+                                            scrollOffset.snapTo(newOffset)
+                                        }
 
-                                    // Update terminal buffer scrollback position
-                                    val scrolledLines =
-                                        (newOffset / baseCharHeight).toInt()
-                                    screenState.scrollBy(scrolledLines - screenState.scrollbackPosition)
+                                        // Update terminal buffer scrollback position
+                                        val scrolledLines =
+                                            (newOffset / baseCharHeight).toInt()
+                                        screenState.scrollBy(scrolledLines - screenState.scrollbackPosition)
+                                    }
                                 }
 
                                 else -> {}
                             }
 
+                            // Always consume on Main pass to prevent the
+                            // HorizontalPager's scrollable from intercepting
+                            // drags. Tab swiping still works because the
+                            // pagerSwipeOverride runs on Initial pass (before Main).
                             change.consume()
                         }
 
                         // 6. Gesture ended - cleanup
                         gestureEnded = true
                         longPressJob.cancel()
-
+                        callbackLongPressJob?.cancel()
                         when (gestureType) {
                             GestureType.Scroll -> {
-                                // Apply fling animation
-                                val velocity = velocityTracker.calculateVelocity()
-                                coroutineScope.launch {
-                                    var targetValue = scrollOffset.targetValue
-                                    scrollOffset.animateDecay(
-                                        initialVelocity = velocity.y,
-                                        animationSpec = splineBasedDecay(density)
-                                    ) {
-                                        targetValue = value
-                                        // Update terminal buffer during animation
-                                        val scrolledLines =
-                                            (value / baseCharHeight).toInt()
-                                        screenState.scrollBy(scrolledLines - screenState.scrollbackPosition)
+                                // Flush any remaining accumulated scroll that didn't
+                                // reach the threshold — ensures small flicks register.
+                                if (gestureCallback != null && kotlin.math.abs(accumulatedScrollY) > SCROLL_THRESHOLD_PX / 3f) {
+                                    val scrollUp = accumulatedScrollY > 0  // natural: positive drag = scroll up
+                                    val col = (down.position.x / baseCharWidth).toInt()
+                                        .coerceIn(0, screenState.snapshot.cols - 1)
+                                    val row = (down.position.y / baseCharHeight).toInt()
+                                        .coerceIn(0, screenState.snapshot.rows - 1)
+                                    val consumed = gestureCallback.onScroll(col, row, scrollUp)
+                                    if (!consumed) {
+                                        val scrollDir = if (scrollUp) 1 else -1
+                                        screenState.scrollBy(scrollDir)
+                                        coroutineScope.launch {
+                                            scrollOffset.snapTo(
+                                                screenState.scrollbackPosition * baseCharHeight
+                                            )
+                                        }
                                     }
+                                } else if (gestureCallback == null) {
+                                    // Apply fling animation (only for non-callback scrollback)
+                                    val velocity = velocityTracker.calculateVelocity()
+                                    coroutineScope.launch {
+                                        var targetValue = scrollOffset.targetValue
+                                        scrollOffset.animateDecay(
+                                            initialVelocity = velocity.y,
+                                            animationSpec = splineBasedDecay(density)
+                                        ) {
+                                            targetValue = value.coerceIn(0f, maxScroll)
+                                            // Update terminal buffer during animation
+                                            val scrolledLines =
+                                                (targetValue / baseCharHeight).toInt()
+                                            screenState.scrollBy(scrolledLines - screenState.scrollbackPosition)
+                                        }
 
-                                    // Clamp final position if needed
-                                    if (targetValue < 0f) {
-                                        scrollOffset.snapTo(0f)
-                                        screenState.scrollToBottom()
-                                    } else if (targetValue > maxScroll) {
-                                        scrollOffset.snapTo(maxScroll)
-                                        screenState.scrollToTop()
+                                        // Snap to final clamped position
+                                        scrollOffset.snapTo(targetValue.coerceIn(0f, maxScroll))
+                                        if (targetValue <= 0f) {
+                                            screenState.scrollToBottom()
+                                        }
                                     }
                                 }
                             }
@@ -1008,28 +1161,44 @@ fun TerminalWithAccessibility(
                             }
 
                             GestureType.Undetermined -> {
-                                // This is a tap. If a selection is active, clear it.
-                                // Otherwise, check for hyperlink or forward the tap.
-                                if (selectionManager.mode != SelectionMode.NONE) {
+                                // No drag occurred — this is a tap
+                                if (isHorizontalDrag) {
+                                    // Horizontal swipe — not a tap (selection already
+                                    // cleared during classification above)
+                                } else if (inPinchCooldown) {
+                                    // Suppress accidental taps from pinch finger liftoff
+                                } else if (selectionManager.mode != SelectionMode.NONE) {
                                     selectionManager.clearSelection()
                                 } else {
-                                    // Check if tap is on a hyperlink
                                     val tapCol = (down.position.x / baseCharWidth).toInt()
                                         .coerceIn(0, screenState.snapshot.cols - 1)
                                     val tapRow = (down.position.y / baseCharHeight).toInt()
                                         .coerceIn(0, screenState.snapshot.rows - 1)
+
+                                    // Check hyperlinks first — they take priority over
+                                    // mouse mode callbacks so URLs are always tappable.
                                     val line = screenState.getVisibleLine(tapRow)
                                     val hyperlinkUrl = line.getHyperlinkUrlAt(tapCol)
 
                                     if (hyperlinkUrl != null) {
-                                        // User tapped on a hyperlink
                                         onHyperlinkClick(hyperlinkUrl)
                                     } else {
-                                        // Request focus when terminal is tapped to show keyboard
-                                        if (keyboardEnabled) {
-                                            focusRequester.requestFocus()
+                                        // Give callback chance to handle tap (mouse mode)
+                                        val callbackHandled = gestureCallback?.onTap(tapCol, tapRow) == true
+
+                                        if (!callbackHandled) {
+                                            if (keyboardEnabled) {
+                                                focusRequester.requestFocus()
+                                            }
+                                            val now = System.currentTimeMillis()
+                                            if (now - lastTapTime < 300) {
+                                                onTerminalDoubleTap()
+                                                lastTapTime = 0L
+                                            } else {
+                                                onTerminalTap()
+                                                lastTapTime = now
+                                            }
                                         }
-                                        onTerminalTap()
                                     }
                                 }
                             }
@@ -1046,13 +1215,6 @@ fun TerminalWithAccessibility(
                     .clearAndSetSemantics {
                         // Hide Canvas from accessibility tree - AccessibilityOverlay provides semantic structure
                     }
-                    .graphicsLayer {
-                        translationX = zoomOffset.x * zoomScale
-                        translationY = zoomOffset.y * zoomScale
-                        scaleX = zoomScale
-                        scaleY = zoomScale
-                        transformOrigin = zoomOrigin
-                    }
             ) {
                 // Fill background
                 drawRect(
@@ -1060,7 +1222,7 @@ fun TerminalWithAccessibility(
                     size = size
                 )
 
-                // Draw each line (zoom/pan applied via graphicsLayer)
+                // Draw each line
                 for (row in 0 until screenState.snapshot.rows) {
                     val line = screenState.getVisibleLine(row)
                     drawLine(
@@ -1166,21 +1328,22 @@ fun TerminalWithAccessibility(
             )
         }
 
-        // Copy button when text is selected
+        // Action buttons when text is selected
         if (selectionManager.mode != SelectionMode.NONE && !selectionManager.isSelecting) {
             val range = selectionManager.selectionRange
             if (range != null) {
-                // Position copy button above the selection
+                // Position buttons above the selection
                 val endPosition = range.getEndPosition()
                 val buttonX = endPosition.second * baseCharWidth
                 val buttonY = endPosition.first * baseCharHeight - with(density) { COPY_BUTTON_OFFSET.toPx() }
 
-                Box(
+                Row(
                     modifier = Modifier
                         .offset(
                             x = with(density) { buttonX.toDp() },
                             y = with(density) { buttonY.coerceAtLeast(0f).toDp() }
-                        )
+                        ),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     FloatingActionButton(
                         onClick = {
@@ -1194,6 +1357,20 @@ fun TerminalWithAccessibility(
                         contentColor = Color.Black
                     ) {
                         Text("Copy", style = MaterialTheme.typography.labelSmall)
+                    }
+                    FloatingActionButton(
+                        onClick = {
+                            val text = clipboardManager.getText()?.text
+                            if (!text.isNullOrEmpty()) {
+                                selectionManager.clearSelection()
+                                terminalEmulator.writeInput(text.toByteArray())
+                            }
+                        },
+                        modifier = Modifier.size(COPY_BUTTON_SIZE),
+                        containerColor = Color.White,
+                        contentColor = Color.Black
+                    ) {
+                        Text("Paste", style = MaterialTheme.typography.labelSmall)
                     }
                 }
             }
@@ -1416,13 +1593,18 @@ private fun isTouchingHandle(
     charHeight: Float,
     hitRadius: Float = HANDLE_HIT_RADIUS
 ): Pair<Boolean, Boolean> {
+    // Handle circles are drawn offset from the character edge by their radius (~12dp).
+    // Start handle points up (circle above the character top),
+    // end handle points down (circle below the character bottom).
+    // Use a generous hit radius centered on the circle's visual center.
+    val handleRadius = charHeight * 0.4f // approximate circle radius
     val startPos = Offset(
         range.startCol * charWidth + charWidth / 2,
-        range.startRow * charHeight
+        range.startRow * charHeight - handleRadius
     )
     val endPos = Offset(
         range.endCol * charWidth + charWidth / 2,
-        range.endRow * charHeight + charHeight
+        range.endRow * charHeight + charHeight + handleRadius
     )
 
     val distToStart = (touchPos - startPos).getDistance()
@@ -1461,10 +1643,12 @@ private fun MagnifyingGlass(
         y = (position.y - verticalOffset - magnifierSizePx).coerceAtLeast(0f)
     )
 
-    // The actual touch point that should be centered in the magnifier
+    // Compute the terminal-coordinate origin that maps the touch point
+    // to the center of the magnifier. scale() uses the Canvas center as
+    // pivot, so the offset is simply position minus half the magnifier.
     val centerOffset = Offset(
-        x = position.x - (magnifierSizePx / magnifierScale) * MAGNIFIER_CENTER_OFFSET_MULTIPLIER,
-        y = position.y - (magnifierSizePx / magnifierScale) * MAGNIFIER_CENTER_OFFSET_MULTIPLIER,
+        x = position.x - magnifierSizePx / 2f,
+        y = position.y - magnifierSizePx / 2f,
     )
 
     Box(

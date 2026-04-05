@@ -209,7 +209,34 @@ internal class ImeInputView(
             return true
         }
 
+        // Guard: when true, sendKeyEvent is suppressed to prevent double input
+        // from BaseInputConnection.commitText() dispatching key events AND
+        // our sendTextInput() both sending the same characters.
+        private var suppressKeyEvents = false
+
+        private val handler = android.os.Handler(android.os.Looper.getMainLooper())
+
+        // Enter deduplication: commitText("\n") always defers to sendKeyEvent.
+        // If sendKeyEvent(ENTER) arrives (from the same IME action), we cancel
+        // the deferred dispatch. If it doesn't arrive within one frame (~16ms),
+        // the deferred dispatch fires — covering IMEs that only commitText.
+        private var enterHandledByKeyEvent = false
+        private val enterFallbackRunnable = Runnable {
+            if (!enterHandledByKeyEvent) {
+                this@ImeInputView.dispatchKeyEvent(
+                    KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER),
+                )
+            }
+            enterHandledByKeyEvent = false
+        }
+
         override fun sendKeyEvent(event: KeyEvent): Boolean {
+            if (suppressKeyEvents) return true
+            if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_ENTER) {
+                // Real Enter from IME — cancel any deferred commitText Enter
+                enterHandledByKeyEvent = true
+                handler.removeCallbacks(enterFallbackRunnable)
+            }
             val result = this@ImeInputView.dispatchKeyEvent(event)
             // After any key event, clear the IME's text buffer and reset the selection to (0,0).
             // This prevents Gboard from accumulating terminal input into its suggestion context
@@ -223,13 +250,30 @@ internal class ImeInputView(
 
         override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
             val committedText = text?.toString() ?: ""
+            // super.commitText() updates the Editable state (needed for IME sync)
+            // but also dispatches key events via sendKeyEvent(). Suppress those
+            // to avoid double input — we send the text ourselves via sendTextInput().
+            suppressKeyEvents = true
             super.commitText(text, newCursorPosition)
+            suppressKeyEvents = false
 
             if (committedText.isNotEmpty()) {
                 if (composingText.isNotEmpty()) {
                     sendBackspaces(composingText.length)
                 }
-                sendTextInput(committedText)
+                // Filter newlines from committed text — Enter is handled by
+                // sendKeyEvent(KEYCODE_ENTER) when the IME sends both.
+                // For IMEs that only commitText("\n"), a deferred fallback
+                // dispatches Enter after one frame if sendKeyEvent didn't fire.
+                val filtered = committedText.replace("\n", "").replace("\r", "")
+                if (filtered.isNotEmpty()) {
+                    sendTextInput(filtered)
+                } else if (committedText.contains('\n') || committedText.contains('\r')) {
+                    // Defer Enter dispatch — give sendKeyEvent a chance to handle it
+                    enterHandledByKeyEvent = false
+                    handler.removeCallbacks(enterFallbackRunnable)
+                    handler.postDelayed(enterFallbackRunnable, 16)
+                }
             }
             composingText = ""
             // Clear the internal Editable to prevent unbounded accumulation
