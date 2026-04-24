@@ -689,6 +689,7 @@ fun TerminalWithAccessibility(
         modifier = modifier
             .fillMaxSize()
             .onSizeChanged {
+                Log.d("DSP_RESIZE", "onSizeChanged: ${availableWidth}x${availableHeight} -> ${it.width}x${it.height} t=${System.currentTimeMillis()}")
                 availableWidth = it.width
                 availableHeight = it.height
             }
@@ -771,6 +772,7 @@ fun TerminalWithAccessibility(
 
             val dimensions = terminalEmulator.dimensions
             if (newRows != dimensions.rows || newCols != dimensions.columns) {
+                Log.d("DSP_RESIZE", "emulator.resize: ${dimensions.columns}x${dimensions.rows} -> ${newCols}x${newRows} availPx=${availableWidth}x${availableHeight} chPx=${baseCharWidth}x${baseCharHeight} t=${System.currentTimeMillis()}")
                 terminalEmulator.resize(newRows, newCols)
             }
         }
@@ -1067,6 +1069,8 @@ fun TerminalWithAccessibility(
                                                 .coerceIn(0, screenState.snapshot.cols - 1)
                                             val row = (change.position.y / baseCharHeight).toInt()
                                                 .coerceIn(0, screenState.snapshot.rows - 1)
+                                            val emuDim = terminalEmulator.dimensions
+                                            Log.d("DSP_RESIZE", "scroll(drag): col=$col row=$row up=$scrollUp snap=${screenState.snapshot.cols}x${screenState.snapshot.rows} emu=${emuDim.columns}x${emuDim.rows} t=${System.currentTimeMillis()}")
                                             val consumed = gestureCallback.onScroll(col, row, scrollUp)
                                             if (!consumed) {
                                                 // Callback didn't handle it — do scrollback
@@ -1118,6 +1122,8 @@ fun TerminalWithAccessibility(
                                         .coerceIn(0, screenState.snapshot.cols - 1)
                                     val row = (down.position.y / baseCharHeight).toInt()
                                         .coerceIn(0, screenState.snapshot.rows - 1)
+                                    val emuDim = terminalEmulator.dimensions
+                                    Log.d("DSP_RESIZE", "scroll(flush): col=$col row=$row up=$scrollUp snap=${screenState.snapshot.cols}x${screenState.snapshot.rows} emu=${emuDim.columns}x${emuDim.rows} t=${System.currentTimeMillis()}")
                                     val consumed = gestureCallback.onScroll(col, row, scrollUp)
                                     if (!consumed) {
                                         val scrollDir = if (scrollUp) 1 else -1
